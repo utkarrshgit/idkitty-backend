@@ -21,12 +21,25 @@ export const clearChallenge = (did) => {
   challenges.delete(did);
 };
 
-export const verifySignature = (challenge, signature, publicKeyHex) => {
+export const verifySignature = async (challenge, signature, publicKeyHex) => {
   try {
-    const verify = crypto.createVerify("SHA256");
-    verify.update(challenge);
-    const pubKeyBuffer = Buffer.from(publicKeyHex, "hex");
-    return verify.verify(pubKeyBuffer, Buffer.from(signature, "hex"));
+    const { subtle } = crypto.webcrypto;
+
+    const publicKey = await subtle.importKey(
+      "raw",
+      Buffer.from(publicKeyHex, "hex"),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+
+    const encoder = new TextEncoder();
+    return await subtle.verify(
+      { name: "ECDSA", hash: "SHA-256" },
+      publicKey,
+      Buffer.from(signature, "hex"),
+      encoder.encode(challenge)
+    );
   } catch (error) {
     return false;
   }

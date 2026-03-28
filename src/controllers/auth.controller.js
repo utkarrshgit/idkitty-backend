@@ -39,7 +39,7 @@ export const verifyAuth = async (req, res) => {
         .json({ success: false, error: "Identity not found" });
     }
 
-    const isValid = verifySignature(challenge, signature, identity.publicKey);
+    const isValid = await verifySignature(challenge, signature, identity.publicKey);
 
     if (!isValid) {
       return res

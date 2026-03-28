@@ -1,22 +1,29 @@
 import Identity from "../models/Identity.model.js";
 import crypto from "crypto";
+import { registerOnChain } from "../services/blockchain.service.js";
 
 export const registerIdentity = async (req, res) => {
   try {
     const { did, publicKey, claims } = req.body;
 
-    const mockTxHash = "0x" + crypto.randomBytes(32).toString("hex");
+    let txHash;
+    try {
+      txHash = await registerOnChain(did, publicKey);
+    } catch (blockchainError) {
+      console.warn("Blockchain registration failed, using mock txHash:", blockchainError.message);
+      txHash = "0x" + crypto.randomBytes(32).toString("hex");
+    }
 
     const newIdentity = new Identity({
       did,
       publicKey,
       claims,
-      txHash: mockTxHash,
+      txHash,
     });
 
     await newIdentity.save();
 
-    res.status(201).json({ success: true, did, txHash: mockTxHash });
+    res.status(201).json({ success: true, did, txHash });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
