@@ -49,6 +49,9 @@ export const verifyAuth = async (req, res) => {
 
     clearChallenge(did);
 
+    identity.authCount += 1;
+    await identity.save();
+
     const token = jwt.sign(
       { did: identity.did, claims: identity.claims },
       process.env.JWT_SECRET,

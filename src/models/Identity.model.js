@@ -8,6 +8,7 @@ const identitySchema = new mongoose.Schema({
     email: { type: String },
   },
   txHash: { type: String, required: true },
+  authCount: { type: Number, default: 0 },
   createdAt: { type: Date, default: Date.now },
 });
 
