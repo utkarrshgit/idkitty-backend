@@ -86,4 +86,4 @@ Runs at `http://localhost:5001`
 
 ## Frontend
 
-→ [utkarrshgit/IDKitty-web](https://github.com/utkarrshgit/IDKitty-web)
+→ [swayam-mishra/IDKitty-web](https://github.com/swayam-mishra/IDKitty-web)
