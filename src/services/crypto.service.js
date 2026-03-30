@@ -21,6 +21,10 @@ export const clearChallenge = (did) => {
   challenges.delete(did);
 };
 
+export const getActiveChallengeCount = () => {
+  return challenges.size;
+};
+
 export const verifySignature = async (challenge, signature, publicKeyHex) => {
   try {
     const { subtle } = crypto.webcrypto;
