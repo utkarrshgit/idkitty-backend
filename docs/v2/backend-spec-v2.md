@@ -161,6 +161,16 @@ const IdentitySchema = new mongoose.Schema({
   metadata:      { type: mongoose.Schema.Types.Mixed, default: {} },
   devices:       { type: [DeviceSchema], default: [] },
   tenantIds:     [{ type: mongoose.Schema.Types.ObjectId, ref: 'Tenant' }],
+  username: {
+    type:      String,
+    unique:    true,
+    sparse:    true,    // allows multiple null values (identities without usernames)
+    lowercase: true,
+    trim:      true,
+    match:     /^[a-z0-9_]{3,20}$/,
+    index:     true,
+  },
+  usernameChangedAt: { type: Date, default: null },
   authCount:     { type: Number, default: 0 },
   revokedAt:     { type: Date, default: null },
   createdAt:     { type: Date, default: Date.now },
@@ -211,8 +221,9 @@ const TenantSchema = new mongoose.Schema({
   planLimits:     { type: PlanLimitsSchema, default: () => ({}) },
   usageCount:     { type: Number, default: 0 },      // auths this month
   usageResetAt:   { type: Date, default: () => new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) },
-  active:         { type: Boolean, default: true },
-  adminNotes:     { type: String },
+  active:               { type: Boolean, default: true },
+  quickStartDismissed:  { type: Boolean, default: false },
+  adminNotes:           { type: String },
   createdAt:      { type: Date, default: Date.now },
   updatedAt:      { type: Date, default: Date.now },
 });
@@ -245,6 +256,8 @@ const AuditLogSchema = new mongoose.Schema({
       'DEVICE_ADDED',
       'DEVICE_REVOKED',
       'IDENTITY_REVOKED',
+      'USERNAME_CLAIMED',
+      'USERNAME_CHANGED',
     ],
   },
   ip:         { type: String },
@@ -294,6 +307,57 @@ SessionSchema.index({ did: 1, tenantId: 1 });
 
 export default mongoose.model('Session', SessionSchema);
 ```
+
+---
+
+### `ReleasedUsername.model.js`
+
+Tracks usernames that were recently released, preventing immediate re-registration by squatters. Documents are auto-deleted after 7 days via MongoDB TTL index, at which point the username becomes claimable again.
+
+```js
+import mongoose from 'mongoose';
+
+const ReleasedUsernameSchema = new mongoose.Schema({
+  username:   { type: String, required: true, index: true },
+  releasedAt: { type: Date,   required: true, default: Date.now },
+  releasedBy: { type: String, required: true },  // DID that released it
+});
+
+// TTL index — auto-delete after 7 days; username becomes claimable again
+ReleasedUsernameSchema.index({ releasedAt: 1 }, { expireAfterSeconds: 604800 });
+
+export default mongoose.model('ReleasedUsername', ReleasedUsernameSchema);
+```
+
+---
+
+## Username System
+
+Usernames are a human-readable discovery layer on top of DIDs. They are stored in MongoDB only — not on-chain. The DID remains the cryptographic identity; the username is a mutable alias.
+
+### Format Rules
+
+- **Length:** 3–20 characters
+- **Allowed characters:** lowercase alphanumeric + underscores only
+- **Regex:** `/^[a-z0-9_]{3,20}$/`
+- **Case handling:** case-insensitive on input, stored and compared as lowercase
+- **Uniqueness:** enforced globally across all identities (sparse unique index)
+- **Optional:** an identity can exist without a username — the existing DID-only flow is unchanged
+
+### Reserved Words
+
+The following usernames cannot be registered:
+
+```
+admin, idkitty, support, help, system, root, api, null, undefined,
+wallet, did, identity, auth, login, signup, register, me, self
+```
+
+### Change Policy
+
+- A username can be changed at most once every **30 days** (enforced via `usernameChangedAt`)
+- When a username is changed, the old username enters a **7-day hold** (`ReleasedUsername` collection) before becoming claimable by anyone else
+- An identity can release its username entirely (set to `null`); the old username enters the same 7-day hold
 
 ---
 
@@ -368,6 +432,7 @@ z.object({
   "txHash": "0xabc...",
   "blockchainStatus": "confirmed",
   "claims": { "name": "Swayam" },
+  "username": "swayam",
   "createdAt": "2025-01-01T00:00:00.000Z",
   "revokedAt": null,
   "didDocument": {
@@ -448,6 +513,146 @@ z.object({
 
 ---
 
+#### `POST /api/identity/:did/add-device`
+
+Add a new device's public key to an existing identity. Authorization comes from a signature produced by the current controlling device — not a JWT.
+
+| Field | Value |
+|---|---|
+| Auth | Signature from existing active key (see body) |
+| Rate limit | 3 req/hour per DID |
+
+**Request body (Zod):**
+```js
+z.object({
+  newDevicePublicKey:   z.string().min(64),
+  deviceLabel:          z.string().max(50).optional(),
+  platform:             z.enum(['web', 'ios', 'android']).optional(),
+  authorizingSignature: z.string(),   // ECDSA-P256 signature over SHA-256(did + newDevicePublicKey + timestamp)
+  timestamp:            z.number(),   // unix ms — must be within 60s of server time
+})
+```
+
+**Response 200:**
+```json
+{
+  "success":  true,
+  "deviceId": "dev_xxxxxxxx",
+  "devices": [
+    {
+      "deviceId":   "dev_xxxxxxxx",
+      "label":      "iPhone 15 Pro",
+      "platform":   "ios",
+      "publicKey":  "04d5e6...",
+      "addedAt":    "2025-01-01T00:00:00.000Z",
+      "lastUsedAt": null
+    }
+  ]
+}
+```
+
+**Behavior:**
+1. Reject if `timestamp` is more than 60 seconds from server time (replay protection).
+2. Load identity from MongoDB; verify `authorizingSignature` against `identity.publicKey` (the current active key) over `SHA-256(did + newDevicePublicKey + timestamp)`.
+3. If invalid → return `401 { error: 'INVALID_AUTHORIZING_SIGNATURE' }`.
+4. Generate `deviceId` (`dev_` + 8 random bytes hex).
+5. Push new `DeviceSchema` entry to `identity.devices[]`.
+6. Enqueue `addKey(newDevicePublicKey, KeyPurpose.Authentication)` on-chain via BullMQ `blockchain-writes` queue.
+7. Write `DEVICE_ADDED` audit log.
+8. Return updated device list.
+
+**Error codes:**
+- `401` — invalid or missing authorizing signature
+- `408` — timestamp outside 60-second window
+- `409` — `newDevicePublicKey` already registered to this DID
+- `429` — rate limit exceeded
+
+---
+
+#### `GET /api/identity/username/:username`
+
+Resolve a username to a full identity. Returns the same response shape as `GET /api/identity/:did`.
+
+| Field | Value |
+|---|---|
+| Auth | None (public) |
+| Rate limit | 30 req/min per IP |
+
+**Behavior:**
+- Lookup `Identity` where `username === req.params.username` (case-insensitive, i.e. lowercase compare)
+- If found: return identical response to `GET /api/identity/:did`
+- If not found: `404 { error: 'USERNAME_NOT_FOUND' }`
+
+---
+
+#### `GET /api/identity/username/:username/available`
+
+Check whether a username is available to claim.
+
+| Field | Value |
+|---|---|
+| Auth | None (public) |
+| Rate limit | 20 req/min per IP |
+
+**Response 200:**
+```json
+{ "available": true,  "username": "swayam" }
+{ "available": false, "username": "swayam", "reason": "taken" }
+{ "available": false, "username": "admin",  "reason": "reserved" }
+{ "available": false, "username": "sw",     "reason": "invalid_format" }
+{ "available": false, "username": "swayam", "reason": "recently_released" }
+```
+
+**Returns `available: false` when:**
+- Username is taken by another identity (`reason: 'taken'`)
+- Username matches the reserved words list (`reason: 'reserved'`)
+- Username fails format validation (`reason: 'invalid_format'`)
+- Username exists in `ReleasedUsername` collection (7-day hold) (`reason: 'recently_released'`)
+
+---
+
+#### `POST /api/identity/:did/username`
+
+Claim or update a username for an identity.
+
+| Field | Value |
+|---|---|
+| Auth | User JWT (`sub` must match `:did`) |
+| Rate limit | 5 req/hour per DID |
+
+**Request body (Zod):**
+```js
+z.object({
+  username: z.string()
+    .min(3).max(20)
+    .regex(/^[a-z0-9_]{3,20}$/, 'Username must be 3–20 chars, lowercase letters, numbers, underscores only')
+    .transform(v => v.toLowerCase()),
+})
+```
+
+**Response 200:**
+```json
+{ "success": true, "username": "swayam", "did": "did:idkitty:polygon-amoy:..." }
+```
+
+**Behavior:**
+1. Validate format — return `400 { error: 'USERNAME_INVALID_FORMAT', message }` if invalid.
+2. Check reserved words list — return `400 { error: 'USERNAME_RESERVED' }` if match.
+3. Check `ReleasedUsername` collection — return `409 { error: 'USERNAME_RECENTLY_RELEASED', reason: 'recently_released' }` if found.
+4. Check availability in `Identity` collection — return `409 { error: 'USERNAME_TAKEN' }` if taken.
+5. Check cooldown: if `identity.usernameChangedAt` is set and less than 30 days ago, return `429 { error: 'USERNAME_CHANGE_COOLDOWN', nextChangeAt: <ISO date> }`.
+6. If the identity already has a username, insert the old username into `ReleasedUsername` with `releasedBy: did`.
+7. Set `identity.username = username` and `identity.usernameChangedAt = new Date()`.
+8. Write `USERNAME_CLAIMED` (first-time) or `USERNAME_CHANGED` (update) to AuditLog.
+9. Return `{ success: true, username, did }`.
+
+**Error codes:**
+- `400` — invalid format or reserved word
+- `409` — username taken or in 7-day release hold
+- `429` — 30-day change cooldown not yet elapsed
+
+---
+
 ### `/api/auth/*`
 
 ---
@@ -508,9 +713,12 @@ z.object({
   "expiresIn":     900,
   "tokenType":     "Bearer",
   "sessionId":     "sess_xxxxxxxx",
-  "did":           "did:idkitty:polygon-amoy:0x..."
+  "did":           "did:idkitty:polygon-amoy:0x...",
+  "username":      "swayam"
 }
 ```
+
+`username` is `null` if the identity has not yet claimed one. The JWT payload also includes `username`: `{ sub: did, claims, tenantId, username, jti }`.
 
 **Response 401 (invalid signature):**
 ```json
@@ -757,6 +965,40 @@ z.object({
 
 ---
 
+#### `PATCH /api/tenants/me/profile`
+
+Partial update of the tenant's profile fields. Also used by the dashboard to persist Quick Start card dismissal.
+
+| Field | Value |
+|---|---|
+| Auth | Tenant API key |
+
+**Request body (Zod):**
+```js
+z.object({
+  name:                 z.string().min(2).max(100).optional(),
+  description:          z.string().max(500).optional(),
+  quickStartDismissed:  z.boolean().optional(),
+})
+```
+
+**Response 200:**
+```json
+{
+  "clientId":            "client_xxx",
+  "name":                "My App",
+  "description":         "Auth for PurrBank",
+  "quickStartDismissed": true
+}
+```
+
+**Behavior:**
+- Applies a partial update (`$set`) to the `Tenant` document for the authenticated tenant.
+- Only the fields present in the request body are updated; all others are left unchanged.
+- Returns only the subset of profile fields listed above (not credentials or plan data).
+
+---
+
 ### `/api/sdk/*`
 
 SDK-optimized endpoints. These are the same as `/api/auth/*` and `/api/identity/*` but:
@@ -789,6 +1031,55 @@ Same as `/api/auth/verify` but returns compact token response.
 #### `GET /api/sdk/identity/:did`
 
 Public DID resolver, minimal response, CDN-cacheable (5 min).
+
+---
+
+#### `GET /api/sdk/auth-status/:sessionId`
+
+Polling endpoint for the QR-based web login flow. Called by the `/login` page every 2 seconds after the QR is displayed.
+
+| Field | Value |
+|---|---|
+| Auth | None |
+| Rate limit | 30 req/min per `sessionId` |
+
+**Response 200:**
+```json
+{
+  "status": "pending"
+}
+```
+```json
+{
+  "status": "approved",
+  "accessToken": "eyJhbGci...",
+  "expiresIn": 900
+}
+```
+```json
+{ "status": "denied" }
+```
+```json
+{ "status": "expired" }
+```
+
+**Response schema:**
+```ts
+{
+  status:       'pending' | 'approved' | 'denied' | 'expired';
+  accessToken?: string;   // only present when status === 'approved'
+  expiresIn?:   number;   // only present when status === 'approved'
+}
+```
+
+**Behavior:**
+1. Look up `session:{sessionId}` in Redis.
+2. If not found → return `{ status: 'expired' }`.
+3. If found and `revokedAt` is set → return `{ status: 'denied' }`.
+4. If found and `accessTokenJti` is set (i.e. access token has been issued) → return `{ status: 'approved', accessToken, expiresIn: 900 }`.
+5. Otherwise → return `{ status: 'pending' }`.
+
+**Note:** `accessToken` is returned directly here for the web QR flow. The mobile app receives its token via the `POST /api/auth/verify` response; this endpoint is only used by the web poller.
 
 ---
 
@@ -1242,12 +1533,14 @@ export interface AuthResult {
   sessionId:    string;
   expiresIn:    number;
   did:          string;
+  username:     string | null;   // null if identity has not yet claimed a username
 }
 
 export interface TokenClaims {
   sub:      string;    // DID
   claims:   { name?: string; email?: string };
   tenantId: string;
+  username: string | null;       // null if identity has not yet claimed a username
   jti:      string;
   iat:      number;
   exp:      number;
@@ -1406,6 +1699,25 @@ export class IDKittyClient {
     const res = await fetch(`${this.baseUrl}/api/sdk/identity/${encodeURIComponent(did)}`);
     if (!res.ok) throw await this._error(res, 'IDENTITY_NOT_FOUND');
     return res.json() as Promise<Identity>;
+  }
+
+  async resolveUsername(username: string): Promise<Identity> {
+    const clean = username.startsWith('@') ? username.slice(1) : username;
+    const res = await fetch(
+      `${this.baseUrl}/api/identity/username/${encodeURIComponent(clean)}`
+    );
+    if (!res.ok) throw await this._error(res, 'USERNAME_NOT_FOUND');
+    return res.json() as Promise<Identity>;
+  }
+
+  async checkUsernameAvailable(username: string): Promise<boolean> {
+    const clean = username.startsWith('@') ? username.slice(1) : username;
+    const res = await fetch(
+      `${this.baseUrl}/api/identity/username/${encodeURIComponent(clean)}/available`
+    );
+    if (!res.ok) return false;
+    const data = await res.json() as { available: boolean };
+    return data.available;
   }
 
   private async _error(res: Response, code: string) {

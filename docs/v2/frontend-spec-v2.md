@@ -176,6 +176,26 @@ IDkitty-dashboard/
 
 ---
 
+## UX Copy Guidelines
+
+All user-facing text must use the labels below. Technical terms must never appear in UI copy shown to end users. Developer-facing surfaces (`/dashboard`, `/docs`, `/dashboard/*`) are exempt from these rules.
+
+| Technical Term | User-Facing Label | Context |
+|---|---|---|
+| DID | Your Identity ID | Show the DID string as small subtext beneath the label |
+| Public key | Your Identity Address | Shown during identity creation and on the identity card |
+| Private key | Your Signing Key | Shown during creation/export; never log or transmit |
+| Challenge | Sign-in request | Shown on the ApproveScreen and login flow |
+| Signature | *(never shown to end users)* | Internal only — omit from all UI copy |
+| ECDSA P-256 | *(never shown to end users)* | Internal only — omit from all UI copy |
+| Polygon Amoy | Secured on blockchain | Network name shown in tooltip only, never inline |
+| txHash | Blockchain receipt | Shown after on-chain registration or revocation |
+| clientId | clientId | Developer-facing only — keep as-is |
+| clientSecret | clientSecret | Developer-facing only — keep as-is |
+| DID (in user context) | @username or Your Identity ID | If the user has a username, show it as the primary identifier. Never show the raw DID as the primary label — relegate it to subtext, Advanced sections, Polygonscan links, and copy-for-developers flows. |
+
+---
+
 ## Routes
 
 | Route                   | Protection    | Description                                    |
@@ -184,7 +204,7 @@ IDkitty-dashboard/
 | `/docs`                 | Public        | Integration docs + live SDK code examples      |
 | `/identity`             | Public        | Public DID resolver widget                     |
 | `/create`               | Public        | Identity creation wizard (v1 updated)          |
-| `/login`                | Public        | IDKitty challenge-based dashboard login        |
+| `/login`                | Public        | IDKitty sign-in request dashboard login        |
 | `/dashboard`            | Tenant auth   | API keys, usage chart, recent events           |
 | `/dashboard/settings`   | Tenant auth   | Webhook config, origins, rotate secret         |
 | `/dashboard/audit`      | Tenant auth   | Audit log table                                |
@@ -197,8 +217,8 @@ IDkitty-dashboard/
 
 Sections:
 1. **Hero**: Headline `"AUTH THAT YOU OWN."`, subtext about decentralized AaaS, two CTAs: `[GET YOUR API KEY]` (→ /dashboard) and `[READ THE DOCS]` (→ /docs).
-2. **Live Stats Strip**: `totalTenants`, `totalIdentities`, `totalAuthentications` — fetched from `/api/stats`, polled every 60s.
-3. **How AaaS Works**: Three-step process cards — "Register your app → Integrate the SDK → Users authenticate".
+2. **Live Stats Strip**: `totalTenants`, `totalIdentities`, `totalAuthentications` — fetched from `/api/stats`, polled every 60s. Includes a marquee strip with scrolling feature callouts; replace `"100% client-side key generation"` with `"Own your @username — no platform can take it"`.
+3. **How AaaS Works**: Three-step process cards — Step 1: *"Pick a @username. Your identity is yours — not ours."*, Step 2: "Integrate the SDK", Step 3: "Users authenticate".
 4. **Integration Example**: Live code block showing `@idkitty/sdk` usage with copy button and syntax highlighting.
 5. **Pricing Table**: Free / Pro / Enterprise tiers.
 6. **CTA Footer**: Join waitlist / sign up.
@@ -220,13 +240,139 @@ Code blocks use Prism/Shiki syntax highlighting. All examples are copy-paste rea
 
 ### `/identity` — DID Resolver
 
-Contains the `DIDResolver` component. User types a DID, hits enter, sees the identity card + DID Document JSON.
+Contains the `DIDResolver` component with two lookup tabs:
+
+- **Tab 1 — By DID**: User types their Identity ID, hits enter, sees the identity card + DID Document JSON. (existing behaviour)
+- **Tab 2 — By Username**: Input accepts `@swayam` or `swayam` (strips leading `@`). Calls `GET /api/identity/username/:username` and renders the same `IdentityCard`.
+
+---
+
+### `/create` — Identity Creation Wizard
+
+3-step flow for web users creating a new identity.
+
+**Step 1 — GENERATE**
+- Button `[GENERATE KEYPAIR]` → derives keypair client-side using `window.crypto.subtle` (ECDSA P-256)
+- Shows Your Identity ID in a cream terminal box (DID string shown as subtext)
+- Shows Your Identity Address (truncated)
+- Signing Key held in memory only — never sent to the server
+
+**Step 2 — CLAIMS** (optional)
+- Name input, email input
+- `[SKIP]` and `[CONTINUE]` buttons
+
+**Step 2.5 — CHOOSE A USERNAME** (optional)
+
+Label: `CHOOSE A USERNAME`
+
+Subtext: *"Pick a name so others can find you without a long ID string."*
+
+```
+  @[                    ]
+  ✓ @swayam is available    ← green, shown after availability check
+```
+
+- Prefix `@` shown as non-editable input adornment
+- Real-time availability check: debounced 400ms, calls `GET /api/identity/username/:username/available`
+- States:
+  - Typing: neutral (no indicator)
+  - Checking: grey *"Checking..."* text below input
+  - Available: green *"✓ @swayam is available"*
+  - Taken: red *"✗ @swayam is taken"*
+  - Reserved: red *"✗ This username is reserved"*
+  - Invalid format: red inline validation message
+- `[SKIP FOR NOW]` text link — username can be claimed later from the identity's Settings page
+- If a username is entered and valid, it is claimed via `POST /api/identity/:did/username` after the SAVE step completes
+
+**Step 3 — SAVE**
+
+Three export paths presented in priority order:
+
+**Primary — SAVE TO MOBILE APP (Recommended)**
+- Cyan button, large
+- Generates a one-time encrypted QR payload: `{ did, privateKey, claims }`
+- QR is displayed full-size on screen for scanning
+- User scans with the IDKitty mobile app
+- Mobile app receives payload, saves Signing Key to `expo-secure-store`, and sends a confirmation signal back; web page clears the key from memory
+- On confirmation: page shows `"✓ Saved to your IDKitty app"` and advances to success state
+- Note shown below button: *"Requires the IDKitty mobile app to be installed. If unavailable, use Download Backup File."*
+
+**Secondary — DOWNLOAD BACKUP FILE**
+- Ghost button
+- User sets a password (min 12 chars; strength indicator shown inline)
+- Generates an encrypted keystore file using AES-256-GCM with a PBKDF2-derived key
+- File downloaded as: `idkitty-backup-<did-prefix>.json`
+- Warning shown: *"Keep this file offline. You will need your password to recover access."*
+
+**Tertiary — SHOW KEY (Advanced)**
+- Small text link, not a styled button
+- Opens `ConfirmModal` with message: *"I understand that losing this key means permanent loss of access. There is no recovery."*
+- Only after user confirms: raw Signing Key is revealed inline in a cream terminal block
+- Warning banner remains visible the entire time the key is shown
 
 ---
 
 ### `/login` — IDKitty-powered Dashboard Login
 
-Uses the same challenge-response flow as v1, but the "service" being authenticated into is the IDKitty dashboard itself. On success, NextAuth creates a session using the verified JWT's claims.
+Two-mode login page. The DID is pre-filled from a URL param (`?did=`) or the identity store. On success, NextAuth creates a session from the verified JWT's claims.
+
+---
+
+#### Mode A — QR Flow (default)
+
+```
+┌────────────────────────────────┐
+│  LOGIN WITH IDKITTY            │
+│                                │
+│  1. Open the IDKitty app       │
+│  2. Tap [Scan QR]              │
+│  3. Point at this code         │
+│                                │
+│  [QR code — 240×240]           │
+│  Expires in 58s  [↻ Refresh]  │
+│                                │
+│  ──── or ────                  │
+│                                │
+│  [Use signing key instead →]   │
+└────────────────────────────────┘
+```
+
+**QR generation:**
+- On page load, auto-fetches a challenge via `GET /api/sdk/challenge/:did`
+- QR encodes: `{ tenantId, did, challenge, appName, appDomain, requestedAt, isVerified }`
+- Countdown timer counts down from the server-returned `expiresIn`
+- Auto-refreshes challenge and regenerates QR every 55 seconds; `[↻ Refresh]` button triggers an immediate refresh
+- Uses React Query with `refetchInterval: 55_000`
+
+**Polling after QR scan:**
+- Once the QR is displayed a session poller starts: `GET /api/sdk/auth-status/:sessionId` every 2 seconds
+- On `status: 'approved'`: page transitions to the success state and redirects
+- On `status: 'denied'`: shows an error banner — *"Sign-in was denied on your device."*
+- On `status: 'expired'`: shows an inline message — *"This request has expired."* and auto-refreshes the QR
+
+**Success state:**
+
+```
+✓ Approved on your device. Signing you in...
+```
+
+Shown as a full-width cyan banner while the redirect completes.
+
+---
+
+#### Mode B — Manual Key Entry (collapsed by default)
+
+Activated by clicking `[Use signing key instead →]`. Expands inline below the divider — does not navigate away.
+
+- **Identity ID or @username** input (pre-filled if available, editable)
+  - Label: *"Your Identity ID or @username"*
+  - Placeholder: `@swayam or did:idkitty:...`
+  - On submit: if input starts with `did:idkitty:` → use directly; if starts with `@` or matches `/^[a-z0-9_]{3,20}$/` → resolve via `GET /api/identity/username/:username` first; otherwise → show validation error
+- Signing Key input (masked, paste-friendly)
+- `[SIGN IN]` button
+- Small warning shown below the button: *"Your signing key never leaves your browser."*
+
+This uses the `ChallengeModal` flow (see below), repositioned as an inline section rather than a modal.
 
 ---
 
@@ -235,11 +381,39 @@ Uses the same challenge-response flow as v1, but the "service" being authenticat
 **Layout**: Fixed left sidebar (`SidebarNav`) + top bar (`TopBar`) + main content area.
 
 Main content:
-1. **Stat row**: 4 `StatCard` components — Total Auths This Month, Success Rate, Active Sessions, API Calls Today.
-2. **Usage Chart**: `UsageChart` — last 30 days auth events.
-3. **API Key Card**: `ApiKeyCard` — shows masked key, copy, rotate.
-4. **Recent Auth Events**: Last 10 events from `AuditLog`, linked to `/dashboard/audit`.
-5. **Webhook Status**: Inline webhook health indicator — last delivery time, fail count.
+1. **Quick Start card**: `QuickStartCard` — shown until dismissed (see spec below).
+2. **Stat row**: 4 `StatCard` components — Total Auths This Month, Success Rate, Active Sessions, API Calls Today.
+3. **Usage Chart**: `UsageChart` — last 30 days auth events.
+4. **API Key Card**: `ApiKeyCard` — shows masked key, copy, rotate.
+5. **Recent Auth Events**: Last 10 events from `AuditLog`, linked to `/dashboard/audit`.
+6. **Webhook Status**: Inline webhook health indicator — last delivery time, fail count.
+
+---
+
+#### Quick Start Card
+
+Replaces the SDK setup and "done" steps removed from `TenantOnboarding`. Shown at the top of the dashboard until the tenant dismisses it. Visibility is controlled by `tenant.quickStartDismissed: boolean` in tenant metadata; `[DISMISS]` PATCHes this flag via `PATCH /api/tenants/me`.
+
+```
+┌─────────────────────────────────────────────────────┐
+│  QUICK START                              [DISMISS]  │
+│  ─────────────────────────────────────────────────  │
+│  ☑  Add an allowed origin         [→ Settings]      │
+│  □  Install the SDK               [→ Docs]           │
+│     npm install @idkitty/sdk                         │
+│  □  Make your first authentication [→ Docs]          │
+│  □  Set up a webhook (optional)   [→ Settings]       │
+└─────────────────────────────────────────────────────┘
+```
+
+- Each step shows a filled checkmark `☑` once complete, derived from tenant state:
+  - **Add an allowed origin** — checked when `tenant.allowedOrigins.length > 0`
+  - **Install the SDK** — always unchecked (client-side only; no way to verify)
+  - **Make your first authentication** — checked when `tenant.totalAuths > 0`
+  - **Set up a webhook** — checked when `tenant.webhookUrl != null`
+- `[→]` links: "Add an allowed origin" and "Set up a webhook" link to `/dashboard/settings`; "Install the SDK" and "Make your first authentication" link to the relevant `/docs` anchor.
+- `[DISMISS]` sits in the top-right corner. Once dismissed the card is permanently hidden for this tenant (not per-session).
+- The inline `npm install @idkitty/sdk` snippet has a copy button.
 
 ---
 
@@ -409,18 +583,89 @@ interface WebhookTestResult {
 
 ### `TenantOnboarding.tsx`
 
-Multi-step wizard shown to new tenants on first dashboard login.
+2-step fast-path wizard shown on first dashboard login. Advanced configuration (origins, webhooks, SDK setup) is deferred to the persistent Quick Start card on the dashboard home.
 
-**Steps:**
-1. **Welcome**: App name, contact email, description
-2. **Allowed Origins**: Add at least one origin URL
-3. **Get Your Keys**: Shows clientId + one-time secret display
-4. **Install SDK**: Copy-paste `npm install @idkitty/sdk` + init code snippet
-5. **Done**: Link to `/docs` and dashboard
+```tsx
+interface TenantOnboardingProps {
+  onComplete: (clientId: string) => void;
+}
 
-State: `currentStep: number`, `formData: Partial<TenantSetupData>`.
+// State:
+// - step: 1 | 2
+// - appName: string
+// - contactEmail: string
+// - description: string          (optional, collapsed by default)
+// - descriptionExpanded: boolean
+// - clientId: string | null       (populated after step 1 submit)
+// - clientSecret: string | null   (one-time, cleared after step 2)
+// - secretCopied: boolean         (must be true to enable [GO TO DASHBOARD →])
+```
 
-Reuses `ConfirmModal` for the "keys generated" step to force user to acknowledge key storage.
+---
+
+#### Step 1 — Name your app
+
+```
+┌─────────────────────────────────────────────────────┐
+│  NAME YOUR APP                           Step 1 of 2 │
+│                                                      │
+│  App name *                                          │
+│  ┌──────────────────────────────────────────────┐   │
+│  │                                              │   │
+│  └──────────────────────────────────────────────┘   │
+│                                                      │
+│  Contact email *                                     │
+│  ┌──────────────────────────────────────────────┐   │
+│  │                                              │   │
+│  └──────────────────────────────────────────────┘   │
+│                                                      │
+│  Add description ▸                                   │
+│                                                      │
+│                              [CONTINUE →]            │
+└─────────────────────────────────────────────────────┘
+```
+
+- App name and contact email are required; inline validation on blur.
+- "Add description ▸" is a toggle that expands a `<textarea>` inline. No page re-render.
+- `[CONTINUE →]` calls `POST /api/tenants` with `{ appName, contactEmail, description? }`. On success, the response includes `clientId` and the one-time `clientSecret`; advances to step 2.
+
+---
+
+#### Step 2 — Your API keys
+
+```
+┌─────────────────────────────────────────────────────┐
+│  YOUR API KEYS                           Step 2 of 2 │
+│                                                      │
+│  CLIENT ID                                           │
+│  client_4a7b9c2d1e3f5a6b              [COPY]        │
+│                                                      │
+│  CLIENT SECRET                                       │
+│  ┌──────────────────────────────────────────────┐   │
+│  │  cs_9f3a...e2b1                              │   │
+│  │                [COPY NOW]                    │   │  ← cyan, large
+│  └──────────────────────────────────────────────┘   │
+│                                                      │
+│  ┌──────────────────────────────────────────────┐   │
+│  │ ⚠ This is the only time your secret will     │   │
+│  │   be shown. Copy it now and store it safely. │   │
+│  └──────────────────────────────────────────────┘   │
+│                                                      │
+│  ☐  I've copied my secret key                        │
+│                                                      │
+│                      [GO TO DASHBOARD →]             │
+│                      (disabled until checkbox ticked)│
+│                                                      │
+│  You can configure origins, webhooks, and other      │
+│  settings later.                                     │
+└─────────────────────────────────────────────────────┘
+```
+
+- `clientId` is shown in full and is always copyable.
+- `clientSecret` is shown in full only on this screen. `[COPY NOW]` copies it to clipboard; the button label changes to `✓ COPIED` for 2 seconds.
+- The warning banner uses `var(--warning)` left-border accent (matches error state spec).
+- `[GO TO DASHBOARD →]` is disabled until the checkbox is ticked. On click: clears `clientSecret` from component state, calls `onComplete(clientId)`, and redirects to `/dashboard`.
+- No back-navigation from step 2 — the secret cannot be re-shown.
 
 ---
 
@@ -456,15 +701,140 @@ Same two-panel layout as v1. Changes for v2:
 - Shows chain badge (`POLYGON AMOY` / `BASE`)
 - QR encodes full DID Document URL (`https://idkitty.io/identity?did=...`)
 
+**Username display:**
+
+If `username` is set:
+- Primary display: `@swayam` — large, prominent, JetBrains Mono
+- Secondary display: `did:idkitty:...0x1a2b` — small, grey, truncated, tap/click to copy
+
+If no `username`:
+- Primary display: "Identity ID" (label)
+- Secondary display: `did:idkitty:...0x1a2b` — truncated
+- Call-to-action: `[Claim your @username →]` — small cyan link
+
 ---
 
 ### `ChallengeModal.tsx` (updated from v1)
 
-Same as v1 but:
-- Uses the new `/api/sdk/challenge/:did` endpoint
-- Countdown based on server-returned `expiresIn` (not hardcoded 60s)
-- Shows requesting app name (`tenantName`) at top — "Signing in to: **My App**"
-- Private key input replaced with "Use Mobile App" option (shows QR for mobile flow) OR manual key entry
+`ChallengeModal` now implements only **Mode B — Manual Key Entry**. The QR flow lives directly on the `/login` page. The component can still be rendered as a modal by other integrators, but on `/login` it is mounted inline inside the collapsed section.
+
+```tsx
+interface ChallengeModalProps {
+  did?:         string;   // pre-filled; user can edit if not provided
+  tenantName?:  string;   // shown in header — "Signing in to: My App"
+  onSuccess:    (jwt: string, sessionId: string) => void;
+  onCancel?:    () => void;
+}
+
+// Internal state:
+// - did: string
+// - privateKeyHex: string   (masked input, never logged)
+// - challenge: string | null
+// - isLoading: boolean
+// - error: string | null
+```
+
+**Behaviour:**
+1. On mount (or when `did` changes): fetches challenge via `GET /api/sdk/challenge/:did`
+2. Countdown timer based on server-returned `expiresIn`; auto-refetches when expired
+3. Header: *"Signing in to: **\<tenantName\>**"* (omitted if `tenantName` not provided)
+4. Identity ID or @username input — pre-filled and editable; if input matches `/^[a-z0-9_]{3,20}$/` or starts with `@`, it is resolved via `GET /api/identity/username/:username` first to extract the DID before fetching the challenge; refetches challenge on change (300ms debounce)
+5. Signing Key input — masked, paste-friendly; value held in component state only, never sent over the network
+6. `[SIGN IN]` button — signs the challenge client-side, POSTs signature to `/api/auth/verify`
+7. Small warning below the button: *"Your signing key never leaves your browser."*
+8. On success: calls `onSuccess(jwt, sessionId)`
+9. On error: shows inline error message in red
+
+---
+
+## Error State Specifications
+
+Error states are displayed inline on the page where the error occurs. Each uses the neobrutalism card style: `border: 2px solid var(--black)`, `var(--shadow-sm)`, with a coloured 4px left-border accent indicating severity.
+
+---
+
+### 1. `AUTH_FAILED` — Invalid signature
+
+**Trigger:** `/api/auth/verify` returns `401` with `code: 'AUTH_FAILED'`
+
+**Left-border accent:** `var(--error)` (#E74B4A)
+
+| Field | Copy |
+|---|---|
+| Title | Sign-in failed |
+| Body | The signing key didn't match the identity `<did>`. Make sure you're using the correct key for this identity. |
+
+**Actions:**
+- `[TRY AGAIN]` — clears the Signing Key input and re-focuses it (cyan button)
+- `[WHICH KEY DO I USE? →]` — links to `/docs#troubleshooting` (ghost button)
+
+---
+
+### 2. `CHALLENGE_EXPIRED` — Challenge expired
+
+**Trigger:** Server returns `410` with `code: 'CHALLENGE_EXPIRED'`, or the client-side countdown reaches zero
+
+**Left-border accent:** `var(--warning)` (#F5A623)
+
+| Field | Copy |
+|---|---|
+| Title | Request expired |
+| Body | Sign-in requests are only valid for 60 seconds. This one has expired. |
+
+**Actions:**
+- `[REQUEST NEW CODE]` — re-fetches challenge via `GET /api/sdk/challenge/:did` (cyan button)
+
+---
+
+### 3. `DID_REVOKED` — Identity revoked
+
+**Trigger:** Any endpoint returns `403` with `code: 'DID_REVOKED'`
+
+**Left-border accent:** `var(--error)` (#E74B4A)
+
+| Field | Copy |
+|---|---|
+| Title | This identity has been revoked |
+| Body | This identity is no longer active. If this was intentional, create a new identity. If not, your signing key may be compromised. |
+
+**Actions:**
+- `[CREATE NEW IDENTITY →]` — navigates to `/create` (cyan button)
+- `[LEARN MORE →]` — links to `/docs#revocation` (ghost button)
+
+---
+
+### 4. `DID_NOT_FOUND` — Identity not found (404)
+
+**Trigger:** Any endpoint returns `404` with `code: 'DID_NOT_FOUND'`
+
+**Left-border accent:** `var(--warning)` (#F5A623)
+
+| Field | Copy |
+|---|---|
+| Title | Identity not found |
+| Body | No identity exists for `<did>`. Check the ID and try again, or create a new one. |
+
+**Actions:**
+- `[TRY AGAIN]` — re-focuses the DID input (cyan button)
+- `[CREATE IDENTITY →]` — navigates to `/create` (ghost button)
+
+---
+
+### 5. Network / RPC error during registration
+
+**Trigger:** `POST /api/identity/register` succeeds but `blockchainStatus` returns `'pending'` or `'failed'`; or a network timeout occurs during the on-chain write
+
+**Left-border accent:** `var(--warning)` (#F5A623)
+
+| Field | Copy |
+|---|---|
+| Title | Blockchain write pending |
+| Body | Your identity was saved, but the blockchain confirmation is delayed. This will resolve automatically — you can continue using your identity now. |
+
+**Actions:**
+- `[CONTINUE →]` — proceeds to the success state (cyan button)
+
+**Note:** This is the graceful degradation path for `blockchainStatus: 'pending'`. The identity is usable immediately; `IdentityCard` will show `⟳ PENDING` until the chain confirms.
 
 ---
 
@@ -732,8 +1102,8 @@ NavigationContainer
 │         (blinking, 96×96)        │
 │                                  │
 │   IDKITTY                        │
-│   Your identity.                 │
-│   No passwords.                  │
+│   Your @username.                │
+│   Your identity. No passwords.   │
 │                                  │
 │   [CREATE IDENTITY →]            │
 │   (cyan bg, black border)        │
@@ -754,20 +1124,171 @@ NavigationContainer
 
 **Step 1 — GENERATE**
 - Button `[GENERATE KEYPAIR]` → calls `cryptoService.generateKeyPair()` using `expo-crypto`
-- Shows DID in cream terminal box
-- Shows public key (truncated)
-- Shows masked private key with `[REVEAL]` toggle
-- Warning: "Screenshot this screen. Store your private key safely."
+- Shows Your Identity ID in cream terminal box (DID string shown as subtext)
+- Shows Your Identity Address (truncated)
+- Shows masked Signing Key with `[REVEAL]` toggle
+- Warning: "Screenshot this screen. Store your Signing Key safely."
 
 **Step 2 — CLAIMS** (optional)
 - Name input, email input
 - `[SKIP]` and `[CONTINUE]` buttons
 
+**Step 2.5 — CHOOSE A USERNAME** (optional)
+
+Label: `CHOOSE A USERNAME`
+
+Subtext: *"Pick a name so others can find you without a long ID string."*
+
+- Input: `@[          ]` — prefix `@` shown as non-editable adornment
+- Real-time availability check: debounced 400ms, calls `GET /api/identity/username/:username/available`
+- States: typing (neutral) / checking (grey) / available (green `✓`) / taken (red `✗`) / reserved (red `✗`) / invalid format (red inline message)
+- `[SKIP FOR NOW]` text link — username can be claimed later from SettingsScreen Section 1
+- If a username is entered and valid, it is claimed via `POST /api/identity/:did/username` after registration completes
+
 **Step 3 — SAVE**
-- Biometric prompt: "Authenticate to save your identity"
-- On biometric success: saves private key to SecureStore, other data to MMKV
+
+Three export paths presented in priority order:
+
+**Primary — SAVE TO THIS DEVICE (Recommended)**
+- Cyan button, large
+- Triggers biometric prompt: *"Authenticate to save your Signing Key"*
+- On biometric success: saves Signing Key to `expo-secure-store` (`requireAuthentication: true`), other identity data to MMKV
 - Calls `POST /api/identity/register` with chain selection
-- Shows success state with DID card
+- Shows success state with Identity ID card
+
+**Secondary — DOWNLOAD BACKUP FILE**
+- Ghost button
+- User sets a password (min 12 chars; strength indicator shown inline)
+- Generates an encrypted keystore file using AES-256-GCM with a PBKDF2-derived key
+- File saved via share sheet: `idkitty-backup-<did-prefix>.json`
+- Warning shown: *"Keep this file offline. You will need your password to recover access."*
+
+**Tertiary — SHOW KEY (Advanced)**
+- Small text link, not a styled button
+- Opens `ConfirmSheet` (bottom sheet) with message: *"I understand that losing this key means permanent loss of access. There is no recovery."*
+- Only after user confirms: raw Signing Key is revealed inline in a cream terminal block
+- Warning banner remains visible the entire time the key is shown
+
+---
+
+## Error State Specifications
+
+Error states on mobile use the `ConfirmSheet` component (bottom sheet). Each sheet has a coloured icon at the top, a title, a body, one primary action button, and a secondary "Dismiss" text link. Screen capture is disabled on all error sheets that display a DID.
+
+---
+
+### 1. `AUTH_FAILED` — Invalid signature
+
+**Trigger:** `/api/auth/verify` returns `401` with `code: 'AUTH_FAILED'`
+
+**Icon:** ✗ (red — `var(--error)`)
+
+| Field | Copy |
+|---|---|
+| Title | Sign-in failed |
+| Body | The signing key didn't match the identity `<did>`. Make sure you're using the correct key for this identity. |
+
+**Primary action:** `[TRY AGAIN]` — closes the sheet and returns to `ApproveScreen`
+
+**Secondary:** Dismiss (text link)
+
+---
+
+### 2. `CHALLENGE_EXPIRED` — Challenge expired
+
+**Trigger:** Client-side countdown reaches zero, or server returns `410` with `code: 'CHALLENGE_EXPIRED'`
+
+**Icon:** ⏱ (yellow — `var(--warning)`)
+
+| Field | Copy |
+|---|---|
+| Title | Request expired |
+| Body | Sign-in requests are only valid for 60 seconds. This one has expired. |
+
+**Primary action:** `[SCAN AGAIN]` — closes the sheet and navigates back to `ScanScreen`
+
+**Secondary:** Dismiss (text link)
+
+---
+
+### 3. `DID_REVOKED` — Identity revoked
+
+**Trigger:** Any endpoint returns `403` with `code: 'DID_REVOKED'`
+
+**Icon:** ✗ (red — `var(--error)`)
+
+| Field | Copy |
+|---|---|
+| Title | This identity has been revoked |
+| Body | This identity is no longer active. If this was intentional, create a new identity. If not, your signing key may be compromised. |
+
+**Primary action:** `[EXPORT RECOVERY DATA]` — triggers the Export Identity flow (biometric-gated) so the user can retrieve their Signing Key before losing access (cyan button)
+
+**Secondary actions (shown below primary, in order):**
+- `[CREATE NEW IDENTITY →]` — navigates to the onboarding `CreateIdentityScreen` (ghost button)
+- Dismiss (text link)
+
+---
+
+### 4. `DID_NOT_FOUND` — Identity not found (404)
+
+**Trigger:** Any endpoint returns `404` with `code: 'DID_NOT_FOUND'`
+
+**Icon:** ? (yellow — `var(--warning)`)
+
+| Field | Copy |
+|---|---|
+| Title | Identity not found |
+| Body | No identity exists for `<did>`. Check the ID and try again, or create a new one. |
+
+**Primary action:** `[TRY AGAIN]` — closes the sheet and returns to the previous screen
+
+**Secondary:** Dismiss (text link)
+
+---
+
+### 5. Network / RPC error during registration
+
+**Trigger:** `POST /api/identity/register` succeeds but `blockchainStatus` returns `'pending'` or `'failed'`
+
+**Icon:** ⟳ (yellow — `var(--warning)`)
+
+| Field | Copy |
+|---|---|
+| Title | Blockchain write pending |
+| Body | Your identity was saved, but the blockchain confirmation is delayed. This will resolve automatically — you can continue using your identity now. |
+
+**Primary action:** `[CONTINUE →]` — closes the sheet and navigates to `HomeScreen` (cyan button)
+
+**Secondary:** Dismiss (text link)
+
+**Note:** The `HomeScreen` `MobileIdentityCard` will show `⟳ PENDING` until the chain confirms. The identity is usable immediately — this is the graceful degradation path for `blockchainStatus: 'pending'`.
+
+---
+
+## Key Export Payload Schema
+
+Used by both the `/create` web page (Download Backup File path) and `CreateIdentityScreen` mobile (Download Backup File path). The QR payload for the primary "Save to Mobile App / Save to This Device" path is an in-memory transfer only and is never persisted to disk in this format.
+
+```json
+{
+  "version": 1,
+  "did": "string",
+  "encryptedPrivateKey": "string",
+  "salt": "string",
+  "iv": "string",
+  "createdAt": "ISO8601"
+}
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `version` | `number` | Schema version — currently `1` |
+| `did` | `string` | Full DID string, e.g. `did:idkitty:poly:0x…` |
+| `encryptedPrivateKey` | `string` | AES-256-GCM ciphertext, base64-encoded; key derived from user password via PBKDF2 (SHA-256, 310 000 iterations) |
+| `salt` | `string` | 32-byte random salt, hex-encoded; unique per export |
+| `iv` | `string` | 12-byte random IV, hex-encoded; unique per export |
+| `createdAt` | `string` | ISO 8601 timestamp of export |
 
 ---
 
@@ -775,9 +1296,9 @@ NavigationContainer
 
 **Path:** `app/(onboarding)/import.tsx`
 
-- DID input
-- Private key input (masked, paste-friendly)
-- `[VERIFY & IMPORT]` → fetches DID from backend to validate public key matches
+- Identity ID input
+- Signing Key input (masked, paste-friendly)
+- `[VERIFY & IMPORT]` → fetches Identity ID from backend to validate Identity Address matches
 - On success: saves to SecureStore, navigates to MainTabs
 
 ---
@@ -791,10 +1312,11 @@ NavigationContainer
 │  IDKITTY          [⚙ Settings]  │
 ├──────────────────────────────────┤
 │  [MobileIdentityCard]            │
-│  • DID (truncated)               │
+│  • @swayam                       │  ← large, if username set
+│  • did:...0x1a2b   (11px grey)  │  ← always shown below username
 │  • Name / email claims           │
 │  • ● ACTIVE    KEY V1            │
-│  • Chain badge: POLYGON AMOY     │
+│  • Secured on blockchain [ℹ]    │
 ├──────────────────────────────────┤
 │  RECENT ACTIVITY                 │
 │  ┌────────────────────────────┐  │
@@ -809,6 +1331,14 @@ NavigationContainer
 └──────────────────────────────────┘
 ```
 
+If no username is set, a yellow banner is shown inside the `MobileIdentityCard` area:
+
+```
+┌──────────────────────────────────┐
+│  Claim your @username →          │  ← yellow bg, taps to SettingsScreen §1
+└──────────────────────────────────┘
+```
+
 ---
 
 ### `ScanScreen`
@@ -819,7 +1349,7 @@ Full-screen QR scanner using `expo-camera`.
 
 - Camera permission request on first open
 - QR viewfinder with IDKitty corner brackets
-- Parses scanned QR: expects `{ tenantId, did, challenge, appName, appIcon? }`
+- Parses scanned QR: expects `{ tenantId, did, challenge, appName, appDomain, requestedAt, isVerified, appIcon? }`
 - On valid QR: navigates to `ApproveScreen` (modal) passing parsed data
 - On invalid QR: shows error toast
 
@@ -834,33 +1364,54 @@ This is the most security-critical screen. Launched from either:
 2. Deep link `idkitty://auth?...`
 3. (Stretch) Push notification tap
 
+**`AuthRequest` interface:**
+
+```tsx
+interface AuthRequest {
+  tenantId:     string;
+  did:          string;
+  challenge:    string;
+  appName:      string;
+  appDomain:    string;   // e.g. "purrbank.io" — extracted from tenant allowedOrigins[0]
+  requestedAt:  number;   // unix timestamp from challenge issuedAt
+  isVerified:   boolean;  // true if tenant has at least one verified allowedOrigin
+  appIcon?:     string;   // optional image URL
+  callbackUrl?: string;   // deep link return URL (deep link flow only)
+}
+```
+
+**Wireframe:**
+
 ```
 ┌──────────────────────────────────┐
-│  AUTHENTICATION REQUEST          │
-├──────────────────────────────────┤
-│  App requesting access:          │
-│  ┌────────────────────────────┐  │
-│  │  [App Icon]   PurrBank     │  │
-│  │  purrbank.io               │  │
-│  └────────────────────────────┘  │
-│                                  │
+│  SIGN-IN REQUEST                 │
+│  ──────────────────────────────  │
+│  [App Icon]  <appName>           │
+│  <appDomain>   [✓ VERIFIED] or   │
+│                [UNVERIFIED]      │
+│  Requested <N> seconds ago       │
+│  ──────────────────────────────  │
 │  Signing in as:                  │
-│  did:idkitty:poly:0x1a2b3c...   │
-│                                  │
-│  Challenge:                      │
-│  ┌────────────────────────────┐  │
-│  │ a3f9c2...7b1d  [EXPIRES 58s]│  │
-│  └────────────────────────────┘  │
-│                                  │
+│  @swayam                         │
+│  did:idkitty:...0x1a2b  [COPY]  │
+│  ──────────────────────────────  │
+│  [▸ Advanced — show challenge]   │  ← collapsed by default
+│  ──────────────────────────────  │
 │  [DENY]          [APPROVE ✓]    │
-│  (ghost/red)     (cyan/bold)     │
 │                                  │
 │  Biometric required to approve.  │
 └──────────────────────────────────┘
 ```
 
+- `[✓ VERIFIED]` badge: cyan bg, black text — shown when `isVerified === true`.
+- `[UNVERIFIED]` badge: grey bg, white text — shown when `isVerified === false`.
+- `Requested <N> seconds ago` is derived from `requestedAt`, updated every second on a `setInterval`.
+- "Signing in as:" shows `@username` on the first line (if set) and the truncated DID on the second line. If no username, only the truncated DID is shown.
+- `[COPY]` copies the full (untruncated) DID to clipboard.
+- The **Advanced** accordion is collapsed by default. When expanded it reveals the raw challenge string in a monospace terminal block. The challenge is never shown in the main view.
+
 **Approve flow:**
-1. Screen shown with challenge + app info.
+1. Screen mounts; `requestedAt` age is computed and a 1-second interval begins.
 2. `[APPROVE]` button triggers `LocalAuthentication.authenticateAsync()`.
 3. On biometric success: `cryptoService.signChallenge(challenge, privateKeyHex)` (loaded from SecureStore).
 4. POST to `/api/auth/verify` with `{ did, signature, tenantId }`.
@@ -870,7 +1421,9 @@ This is the most security-critical screen. Launched from either:
 **Security requirements for this screen:**
 - Screen capture disabled: `expo-screen-capture` `preventScreenCapture()` called on mount
 - Biometric is mandatory — cannot be bypassed
-- 60-second countdown; auto-dismiss on expire
+- If `isVerified === false`: show a yellow warning banner above the action buttons — *"⚠ This app has not verified its domain with IDKitty. Proceed with caution."*
+- If `requestedAt` is more than 55 seconds ago: disable `[APPROVE]` and show *"This request has expired."* in red below the buttons; auto-dismiss the screen at 60 seconds
+- Raw challenge string is hidden behind the collapsed "Advanced" section — never shown in the main view
 
 ---
 
@@ -879,12 +1432,136 @@ This is the most security-critical screen. Launched from either:
 **Path:** `app/(main)/settings.tsx`
 
 Sections:
-1. **Identity**: Name, email, avatar — edit and re-register claims
-2. **Security**: Biometric toggle, rotate key (biometric required)
-3. **Devices**: List of registered devices (from identity.devices[])
-4. **Export Identity**: Shows masked private key with biometric reveal
+1. **Identity**: Name, email, avatar — edit and re-register claims; username claim/change
+2. **Security**: Require biometric to approve sign-in requests (toggle), rotate key (biometric required)
+3. **Recovery Devices**: Add and manage recovery devices (see full spec below)
+4. **Export Identity**: Shows masked Signing Key with biometric reveal
 5. **Danger Zone**: Revoke identity (double-confirm)
 6. **About**: Version, licenses, contact
+
+---
+
+#### Section 1 — Identity (username field)
+
+Below the name, email, and avatar fields:
+
+```
+USERNAME
+@swayam                     [CHANGE USERNAME]
+```
+
+If no username set:
+```
+USERNAME
+Not set                     [CLAIM @USERNAME]
+```
+
+Tapping `[CHANGE USERNAME]` or `[CLAIM @USERNAME]` opens a `ConfirmSheet` (bottom sheet) with:
+- Input: `@[current username or empty]`
+- Real-time availability check (same debounced flow as `CreateIdentityScreen`)
+- If username was changed within the last 30 days: *"You can change your username again on \<date\>."* (input disabled)
+- `[SAVE]` button (disabled until a valid, available username is entered)
+- `[CANCEL]` text link
+
+On save: calls `POST /api/identity/:did/username`.
+
+---
+
+#### Section 2 — Security
+
+**"Require biometric to approve sign-in requests"** toggle (replaces generic "Biometric toggle"):
+- When toggled off, a warning is shown inline before the change is applied: *"Disabling biometrics means anyone with your phone can approve sign-in requests."*
+- User must confirm the warning before the setting takes effect.
+
+**Rotate key**: biometric required to proceed.
+
+---
+
+#### Section 3 — Recovery Devices
+
+**Header:** `RECOVERY DEVICES`
+
+**Subtext:** *"Add a second device. If you lose this phone, you can still access your identity."*
+
+**State A — No recovery device added:**
+
+```
+┌──────────────────────────────────┐
+│  ⚠ You have no recovery device. │
+│  If you lose this phone, your    │
+│  identity cannot be recovered.   │
+└──────────────────────────────────┘
+
+[+ ADD RECOVERY DEVICE]   ← cyan button
+```
+
+**State B — 1 or more recovery devices:**
+
+Each device is shown as a list row:
+- Device label (e.g. "iPhone 15 Pro")
+- Added: `<addedAt date>`
+- Last used: `<lastUsedAt date>` or "Never"
+- `[REVOKE]` button per row — opens `ConfirmSheet` before revoking
+
+Below the list:
+
+```
+[+ ADD ANOTHER DEVICE]   ← ghost button
+```
+
+---
+
+#### Add Recovery Device Flow
+
+**Step 1 — QR generation (current device)**
+
+Current device generates and displays a QR code containing a signed add-device request:
+
+```json
+{
+  "did": "string",
+  "requestingDeviceId": "string",
+  "timestamp": "number",
+  "signature": "string"
+}
+```
+
+The QR is valid for 60 seconds. Screen capture is disabled for this view.
+
+**Step 2 — Scan on second device**
+
+Second device scans the QR using IDKitty's ScanScreen. The app recognises the add-device payload and navigates to `ImportIdentityScreen`, pre-filled with the DID.
+
+**Step 3 — Second device registers its key**
+
+Second device generates its own keypair, then calls:
+
+```
+POST /api/identity/:did/add-device
+Body: { newPublicKey, deviceLabel, authSignature }
+```
+
+`authSignature` is produced by the current (primary) device's Signing Key, authorising the addition.
+
+**Step 4 — On-chain registration**
+
+Backend calls `addKey()` on-chain with `KeyPurpose.Authentication` and adds a `DeviceSchema` entry to the Identity document.
+
+**Step 5 — Confirmation**
+
+Both devices now show the DID as active. The new device appears in the Recovery Devices list with `addedAt` set to now.
+
+---
+
+#### Key Rotation for Recovery (Lost Primary Device)
+
+If the primary device is lost, the recovery device can call:
+
+```
+POST /api/identity/:did/rotate-key
+```
+
+This revokes the lost device's key on-chain and promotes the recovery device's key as the new active key. The recovered identity is then accessible exclusively from the recovery device until a new recovery device is added.
 
 ---
 
@@ -898,7 +1575,7 @@ Each item:
 - App name + icon
 - `✓ SUCCESS` or `✗ FAILED` with event time
 - "X active session" chip on recent entries
-- Tap to expand: full DID, challenge, IP, user agent
+- Tap to expand: full Identity ID, sign-in request, IP, user agent
 
 ---
 
@@ -916,14 +1593,14 @@ const KEYS = {
 export const savePrivateKey = (key: string) =>
   SecureStore.setItemAsync(KEYS.PRIVATE_KEY, key, {
     requireAuthentication: true,     // biometric required on every read
-    authenticationPrompt:  'Authenticate to access your IDKitty identity',
+    authenticationPrompt:  'Authenticate to save your Signing Key',
     keychainAccessible:    SecureStore.WHEN_PASSCODE_SET_THIS_DEVICE_ONLY,
   });
 
 export const loadPrivateKey = () =>
   SecureStore.getItemAsync(KEYS.PRIVATE_KEY, {
     requireAuthentication: true,
-    authenticationPrompt:  'Authenticate to sign authentication request',
+    authenticationPrompt:  'Authenticate to approve this sign-in request',
   });
 
 export const saveDID = (did: string) =>
@@ -1003,6 +1680,40 @@ export const signChallenge = async (challenge: string): Promise<string> => {
 
 ---
 
+## API Service (`services/api.service.ts`)
+
+Thin wrappers around the Axios instance for SDK-facing endpoints consumed by the mobile app and the `/login` page QR flow.
+
+```ts
+import { api } from './api';
+
+// Fetch a sign-in challenge for a given DID
+export const fetchChallenge = (did: string) =>
+  api.get<{ challenge: string; expiresIn: number; sessionId: string }>(
+    `/api/sdk/challenge/${did}`
+  ).then(r => r.data);
+
+// Poll for QR auth result after challenge QR is displayed
+// Returns 'pending' until the mobile app approves/denies, or the challenge expires
+export const checkAuthStatus = (sessionId: string) =>
+  api.get<{ status: 'pending' | 'approved' | 'denied' | 'expired' }>(
+    `/api/sdk/auth-status/${sessionId}`
+  ).then(r => r.data);
+
+// Submit a manually-signed challenge (Mode B / ChallengeModal)
+export const verifySignature = (payload: {
+  did:       string;
+  signature: string;
+  tenantId:  string;
+}) =>
+  api.post<{ accessToken: string; sessionId: string }>(
+    '/api/auth/verify',
+    payload
+  ).then(r => r.data);
+```
+
+---
+
 ## Auth Flows
 
 ### 1. QR-Based Auth Flow
@@ -1010,11 +1721,11 @@ export const signChallenge = async (challenge: string): Promise<string> => {
 ```
 [Integrated App Login Page]
   ↓ App backend generates challenge via GET /api/auth/challenge/:did
-  ↓ App renders QR containing: { tenantId, did, challenge, appName }
+  ↓ App renders QR containing: { tenantId, did, challenge, appName, appDomain, requestedAt, isVerified }
 
 [IDKitty Mobile App]
   ↓ User opens ScanScreen → scans QR
-  ↓ ApproveScreen shown with app name, challenge, 60s countdown
+  ↓ ApproveScreen shown with app name, domain, verified badge, and elapsed time
   ↓ User taps [APPROVE]
   ↓ Biometric prompt (Face ID / fingerprint)
   ↓ On success: loadPrivateKey() from SecureStore
@@ -1091,7 +1802,7 @@ export const signChallenge = async (challenge: string): Promise<string> => {
 
 | URL | Action |
 |---|---|
-| `idkitty://auth?challenge=X&tenantId=Y&appName=Z&callbackUrl=U` | Open ApproveScreen |
+| `idkitty://auth?challenge=X&tenantId=Y&appName=Z&appDomain=D&requestedAt=T&isVerified=1&callbackUrl=U` | Open ApproveScreen |
 | `idkitty://identity/did:idkitty:...` | Open identity viewer for given DID |
 | `idkitty://import?did=X` | Pre-fill ImportIdentityScreen |
 
@@ -1115,6 +1826,9 @@ export const useDeepLink = () => {
           challenge:   String(parsed.queryParams.challenge),
           tenantId:    String(parsed.queryParams.tenantId),
           appName:     String(parsed.queryParams.appName ?? 'Unknown App'),
+          appDomain:   String(parsed.queryParams.appDomain ?? ''),
+          requestedAt: Number(parsed.queryParams.requestedAt ?? Date.now()),
+          isVerified:  parsed.queryParams.isVerified === '1',
           callbackUrl: parsed.queryParams.callbackUrl
             ? String(parsed.queryParams.callbackUrl) : undefined,
         });

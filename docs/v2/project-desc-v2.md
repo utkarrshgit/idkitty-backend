@@ -136,6 +136,8 @@ const claims = await idkitty.verifyToken(accessToken);
 
 ```
 [User visits developer's app]
+  ↓ They identify themselves as @swayam —
+    IDKitty resolves this to their DID and public key transparently
   ↓
 App shows "Login with IDKitty" button
   ↓
@@ -289,6 +291,7 @@ This means: a complete server compromise yields no private keys and no ability t
 | SDK size             | Large             | Medium             | Medium            | < 10kb gzipped        |
 | Free tier            | 7,500 MAU         | 1,000 MAU          | 1,000 MAU         | 1,000 auths/month     |
 | W3C DID standard     | No                | No                 | No                | Yes (DID Core)        |
+| Human-readable identity | No             | No                 | No                | Yes (@username → DID) |
 
 **IDKitty's unique position:** The only AaaS platform where the underlying architecture makes a credential breach physically impossible — not just unlikely.
 
