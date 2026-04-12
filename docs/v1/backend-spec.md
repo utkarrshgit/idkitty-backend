@@ -1,360 +1,564 @@
-# IDKitty — Backend Spec
+# IDKitty v1 — Backend Spec
 
-## Stack
-
-| Layer      | Choice                                      | Version  |
-|------------|---------------------------------------------|----------|
-| Runtime    | Node.js (ES modules, `"type": "module"`)    | —        |
-| Framework  | Express.js                                  | 5.2.1    |
-| Database   | MongoDB + Mongoose                          | 9.3.3    |
-| Crypto     | Node.js `crypto.webcrypto` (Web Crypto API) | built-in |
-| Blockchain | ethers.js + Polygon Amoy testnet            | 6.16.0   |
-| Auth       | JWT (jsonwebtoken)                          | 9.0.3    |
-| Env        | dotenv                                      | 17.3.1   |
-| Deployment | Render.com                                  | —        |
+> Builds on the v0 Express + MongoDB codebase. No new infrastructure. All additions are backwards-compatible with the existing data.
 
 ---
 
-## Folder Structure
+## 1. Tech Stack Changes from v0
 
-```
-idkitty-backend/
-├── src/
-│   ├── controllers/
-│   │   ├── identity.controller.js
-│   │   ├── auth.controller.js
-│   │   └── stats.controller.js
-│   ├── routes/
-│   │   ├── identity.routes.js
-│   │   ├── auth.routes.js
-│   │   └── stats.routes.js
-│   ├── models/
-│   │   └── Identity.model.js
-│   ├── services/
-│   │   ├── crypto.service.js
-│   │   └── blockchain.service.js
-│   ├── middleware/
-│   │   └── verifyJWT.js
-│   └── app.js
-├── contracts/
-│   └── DIDRegistry.json        ← ABI, loaded at runtime by blockchain.service.js
-├── scripts/
-│   └── deploy.js               ← programmatic contract deployment
-├── .env
-├── .env.example
-├── render.yaml                 ← Render.com deployment config
-└── server.js                   ← entry point
-```
+| Layer | v0 | v1 |
+|---|---|---|
+| JWT | HS256 (`jsonwebtoken`) | **RS256** (`jsonwebtoken`) |
+| Rate limiting | None | **`express-rate-limit`** (in-process) |
+| New dependency | — | **`bcryptjs`** (refresh token hashing) |
+| Challenges | In-memory `Map` | In-memory `Map` (unchanged) |
+| Sessions | None | Refresh tokens on Identity document |
+
+No Redis. No BullMQ. No TypeScript. No Fly.io.
 
 ---
 
-## MongoDB Schema
+## 2. Data Models
+
+### 2.1 Identity (extended)
+
+All v0 fields remain. New fields added:
 
 ```js
-// Identity.model.js
+// src/models/identity.model.js
+
 {
-  did:       { type: String, required: true, unique: true },
-  publicKey: { type: String, required: true },
+  did:               { type: String, required: true, unique: true },
+  publicKey:         { type: String, required: true },           // current active key (hex)
+
+  // NEW
+  keyHistory:        [{ publicKey: String, rotatedAt: Date }],   // archived keys
+  keyType:           { type: String, default: 'EC-P256' },       // hardcoded for now
+
   claims: {
-    name:  { type: String },
-    email: { type: String },
+    name:  String,
+    email: String,
   },
-  txHash:    { type: String, required: true },
-  authCount: { type: Number, default: 0 },   // incremented on every successful auth
-  createdAt: { type: Date,   default: Date.now },
+
+  // NEW
+  username:          { type: String, sparse: true, unique: true, lowercase: true },
+  usernameChangedAt: Date,
+
+  // NEW — refresh token store (bcrypt-hashed, TTL enforced in application code)
+  refreshTokens: [{
+    hash:      String,   // bcrypt hash of the raw token
+    expiresAt: Date,     // 30 days from issuance
+  }],
+
+  txHash:            String,
+  authCount:         { type: Number, default: 0 },
+
+  // NEW
+  revokedAt:         Date,   // set when identity is revoked; null = active
+
+  createdAt:         { type: Date, default: Date.now },
+  updatedAt:         Date,
 }
+
+// Indexes
+// { did: 1 }           — unique (already exists)
+// { username: 1 }      — unique sparse (new)
 ```
 
-> No passwords. No secrets. This entire DB can be public and it doesn't matter.
-
----
-
-## API Endpoints
-
-### Identity
-```
-POST   /api/identity/register
-GET    /api/identity/:did
-```
-
-### Auth
-```
-GET    /api/auth/challenge/:did
-POST   /api/auth/verify
-```
-
-### Stats
-```
-GET    /api/stats
-```
-
-### Root
-```
-GET    /                        → health check
-```
-
----
-
-## Endpoint Specs
-
-### `POST /api/identity/register`
-
-Receives DID + public key from the frontend, attempts on-chain registration, saves to MongoDB.
-
-**Request body:**
-```json
-{
-  "did":       "did:idkitty:0x1a2b3c...",
-  "publicKey": "04a1b2c3...",
-  "claims":    { "name": "Swayam", "email": "s@x.com" }
-}
-```
-
-**Response (201):**
-```json
-{
-  "success": true,
-  "did":    "did:idkitty:0x1a2b3c...",
-  "txHash": "0xabc..."
-}
-```
-
-**Graceful blockchain degradation:**
-If the Polygon RPC call fails (network error, missing env vars, etc.), the controller catches the error, logs a warning, and substitutes a random 32-byte hex string as a mock `txHash`. The identity is still saved to MongoDB. This allows the app to function without a live blockchain connection.
-
----
-
-### `GET /api/identity/:did`
-
-Resolves a DID — returns the stored public key, claims, and a Polygonscan link.
-
-**Response (200):**
-```json
-{
-  "did":        "did:idkitty:0x1a2b3c...",
-  "publicKey":  "04a1b2c3...",
-  "claims":     { "name": "Swayam" },
-  "txHash":     "0xabc...",
-  "polygonscan": "https://amoy.polygonscan.com/tx/0xabc..."
-}
-```
-
-**Response (404):**
-```json
-{ "success": false, "error": "Identity not found" }
-```
-
----
-
-### `GET /api/auth/challenge/:did`
-
-Generates a 32-byte random hex challenge, stores it in an in-memory `Map` with a 60-second TTL, and returns it to the client.
-
-**Response (200):**
-```json
-{
-  "challenge": "a3f9c2...randomhex...7b1d",
-  "expiresIn": 60
-}
-```
-
-Challenges are stored as `Map<did, { challenge: string, expiresAt: number }>`. No Redis required. The map is volatile — it resets on server restart.
-
----
-
-### `POST /api/auth/verify`
-
-Verifies the signed challenge against the stored public key using `crypto.webcrypto.subtle` (ECDSA P-256, SHA-256). On success, increments `authCount` and issues a 24-hour JWT.
-
-**Request body:**
-```json
-{
-  "did":       "did:idkitty:0x1a2b3c...",
-  "signature": "3045022100..."
-}
-```
-
-**Response (200 — success):**
-```json
-{ "success": true, "token": "eyJhbGci..." }
-```
-
-**Response (400 — expired or missing challenge):**
-```json
-{ "success": false, "error": "Challenge expired or not found" }
-```
-
-**Response (401 — invalid signature):**
-```json
-{ "success": false, "error": "Invalid signature" }
-```
-
-JWT payload:
-```json
-{ "did": "did:idkitty:...", "claims": { "name": "...", "email": "..." } }
-```
-Expires in 24 hours. Secret: `JWT_SECRET` env var.
-
----
-
-### `GET /api/stats`
-
-Returns aggregate counts from MongoDB and the current in-memory challenge map size. No auth required.
-
-**Response (200):**
-```json
-{
-  "success": true,
-  "stats": {
-    "totalIdentities":      42,
-    "totalAuthentications": 137,
-    "activeChallenges":     3
-  }
-}
-```
-
-`totalAuthentications` is computed via MongoDB aggregation (`$sum: "$authCount"` across all Identity documents). `activeChallenges` is `challenges.size` from the in-memory Map.
-
----
-
-## Crypto Service
+### 2.2 AuditLog (new collection)
 
 ```js
-// src/services/crypto.service.js
-// Uses Node.js built-in crypto.webcrypto — same Web Crypto API as the browser
+// src/models/auditLog.model.js
 
-const { subtle } = crypto;   // Node 19+: global `crypto` exposes webcrypto
+{
+  did:       { type: String, required: true, index: true },
+  event:     {
+    type: String,
+    enum: [
+      'REGISTERED',
+      'AUTH_SUCCESS',
+      'AUTH_FAILED',
+      'KEY_ROTATED',
+      'USERNAME_CLAIMED',
+      'USERNAME_CHANGED',
+      'IDENTITY_REVOKED',
+      'SESSION_REVOKED',
+    ],
+    required: true,
+  },
+  ip:        String,
+  userAgent: String,
+  metadata:  Object,   // e.g. { newUsername: 'alice' }, { reason: 'wrong_signature' }
+  timestamp: { type: Date, default: Date.now },
+}
 
-// Verify an ECDSA P-256 signature
-export const verifySignature = async (challenge, signature, publicKeyHex) => {
-  const publicKey = await subtle.importKey(
-    'raw',
-    Buffer.from(publicKeyHex, 'hex'),
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['verify']
-  );
-  const encoder = new TextEncoder();
-  return await subtle.verify(
-    { name: 'ECDSA', hash: 'SHA-256' },
-    publicKey,
-    Buffer.from(signature, 'hex'),
-    encoder.encode(challenge)
-  );
-};
+// Compound index: { did: 1, timestamp: -1 }
 ```
-
-Other exports from `crypto.service.js`:
-- `generateChallenge(did)` — creates and caches a challenge, returns the hex string
-- `getValidChallenge(did)` — returns challenge string if not expired, else `null`
-- `clearChallenge(did)` — removes challenge after successful auth
-- `getActiveChallengeCount()` — returns `challenges.size`, used by stats endpoint
 
 ---
 
-## Blockchain Service
+## 3. Services
+
+### 3.1 `jwt.service.js` (replace existing)
+
+```js
+// src/services/jwt.service.js
+
+// Load RSA private key from JWT_PRIVATE_KEY env var (base64-encoded PEM)
+// Derive public key from private key using Node crypto
+
+signAccessToken(payload)      // RS256, 15-minute expiry
+                               // payload: { sub: did, username, iat, exp, jti }
+
+signRefreshToken(did)          // random 64-byte hex string (NOT a JWT — raw token)
+                               // caller bcrypt-hashes before storing
+
+verifyAccessToken(token)       // throws on invalid/expired
+
+buildJWKS()                    // returns { keys: [ RSA public key as JWK ] }
+                               // includes: kty, use, alg, kid, n, e
+```
+
+**Environment variables:**
+```
+JWT_PRIVATE_KEY=<base64-encoded RSA-2048 PEM private key>
+JWT_KID=<arbitrary string, e.g. "v1-2024">
+```
+
+**Utility script:**
+```
+scripts/generate-keypair.js
+```
+Generates an RSA-2048 key pair and prints `JWT_PRIVATE_KEY` and `JWT_PUBLIC_KEY` as base64 env vars ready to paste into `.env`.
+
+### 3.2 `crypto.service.js` (unchanged from v0)
+
+```js
+generateChallenge()           // 32-byte random hex string
+verifySignature(challenge, signature, publicKeyHex)  // ECDSA-P256 via crypto.webcrypto.subtle
+```
+
+### 3.3 `audit.service.js` (new)
+
+```js
+// src/services/audit.service.js
+
+writeLog({ did, event, ip, userAgent, metadata })
+// Fire-and-forget: wraps AuditLog.create() in setImmediate; never blocks the request
+// Logs errors to console but does not throw
+```
+
+Call pattern in route handlers:
+```js
+setImmediate(() => auditService.writeLog({ did, event: 'AUTH_SUCCESS', ip: req.ip, userAgent: req.get('user-agent') }));
+```
+
+---
+
+## 4. Middleware
+
+### 4.1 `verifyJWT.js` (new)
+
+```js
+// src/middleware/verifyJWT.js
+// Reads Authorization: Bearer <token>
+// Calls jwtService.verifyAccessToken(token)
+// Attaches decoded payload to req.user = { sub: did, username, jti, ... }
+// Returns 401 on missing/invalid token
+```
+
+### 4.2 `rateLimiter.js` (new)
+
+```js
+// src/middleware/rateLimiter.js
+// Uses express-rate-limit
+
+challengeLimiter   // windowMs: 60_000, max: 10, keyGenerator: req.ip
+verifyLimiter      // windowMs: 60_000, max: 5,  keyGenerator: req.ip
+```
+
+Applied in route definitions:
+```js
+router.get('/challenge/:did', challengeLimiter, challengeController);
+router.post('/verify', verifyLimiter, verifyController);
+```
+
+---
+
+## 5. API Endpoints
+
+### 5.1 Identity Endpoints
+
+#### `POST /api/identity/register` (unchanged from v0)
+
+No changes to request/response. Internally: also writes `REGISTERED` audit log.
+
+```js
+// After existing MongoDB save:
+setImmediate(() => auditService.writeLog({ did, event: 'REGISTERED', ip: req.ip, userAgent: req.get('user-agent') }));
+```
+
+---
+
+#### `GET /api/identity/:did` (unchanged from v0)
+
+Returns existing response. Now also includes `username` and `keyHistory` length:
+
+```json
+{
+  "did": "did:idkitty:0x1a2b3c...",
+  "publicKey": "04ab...",
+  "username": "alice",
+  "claims": { "name": "Alice", "email": "alice@example.com" },
+  "keyVersion": 2,
+  "txHash": "0xabc...",
+  "authCount": 12,
+  "createdAt": "2024-01-01T00:00:00Z"
+}
+```
+
+`keyVersion` = `keyHistory.length + 1` (derived, not stored).
+
+---
+
+#### `POST /api/identity/:did/username`
+
+Claim or change the username for a DID. JWT-protected.
+
+**Request:**
+```json
+{ "username": "alice" }
+```
+
+**Validation:**
+- Format: `/^[a-z0-9][a-z0-9_]{1,18}[a-z0-9]$/` — 3–20 chars, alphanumeric + underscores, no leading/trailing underscore
+- Reserved words: `admin, idkitty, support, help, system, root, api, null, undefined, wallet, did, identity, auth, login, signup, register, me, self`
+- Uniqueness: check `Identity` collection
+- 30-day cooldown: `usernameChangedAt` must be null or > 30 days ago; return 429 with `cooldownUntil` if too soon
+
+**Response 200:**
+```json
+{ "username": "alice", "claimedAt": "2024-01-01T00:00:00Z" }
+```
+
+**Errors:** 400 (invalid format), 409 (taken), 403 (reserved), 429 (cooldown), 401 (no JWT)
+
+**Audit:** `USERNAME_CLAIMED` (first claim) or `USERNAME_CHANGED` (subsequent change)
+
+---
+
+#### `GET /api/identity/username/:username`
+
+Resolve a username to a full identity. Public endpoint.
+
+**Response 200:** Same shape as `GET /api/identity/:did`.
+
+**Errors:** 404 (not found)
+
+> **Router note:** Mount this route *before* `GET /api/identity/:did` so `username` doesn't get captured as a DID param. Or use a `/by-username/:username` path.
+
+---
+
+#### `GET /api/identity/username/:username/available`
+
+Check if a username is available. Public endpoint.
+
+**Response 200:**
+```json
+{
+  "username": "alice",
+  "available": false,
+  "reason": "taken"   // "taken" | "reserved" | "invalid_format" | null (if available)
+}
+```
+
+---
+
+#### `POST /api/identity/:did/rotate-key`
+
+Replace the current signing key. JWT-protected (the `sub` in the JWT must match `:did`).
+
+**Request:**
+```json
+{ "newPublicKey": "04cd..." }
+```
+
+**Steps:**
+1. Load identity; reject if revoked
+2. Move `publicKey` to `keyHistory[]` with `rotatedAt: now`
+3. Set `publicKey = newPublicKey`
+4. Clear `refreshTokens[]` (all existing sessions invalidated)
+5. Save identity
+6. Fire-and-forget: `blockchainService.rotateKey(did, newPublicKey)`
+7. Write `KEY_ROTATED` audit log
+
+**Response 200:**
+```json
+{
+  "did": "did:idkitty:0x...",
+  "newPublicKey": "04cd...",
+  "keyVersion": 3,
+  "rotatedAt": "2024-01-01T00:00:00Z"
+}
+```
+
+**Errors:** 401 (no JWT or DID mismatch), 404 (DID not found), 410 (revoked)
+
+---
+
+#### `POST /api/identity/:did/revoke`
+
+Permanently revoke an identity. JWT-protected (sub must match did).
+
+**Request:** No body required.
+
+**Steps:**
+1. Set `revokedAt = now`
+2. Clear `refreshTokens[]`
+3. Save identity
+4. Write `IDENTITY_REVOKED` audit log
+
+**Response 200:**
+```json
+{ "did": "did:idkitty:0x...", "revokedAt": "2024-01-01T00:00:00Z" }
+```
+
+**Errors:** 401, 404, 410 (already revoked)
+
+---
+
+#### `GET /api/identity/:did/audit`
+
+Paginated audit log for the identity owner. JWT-protected (sub must match did).
+
+**Query params:** `?page=1&limit=25&event=AUTH_SUCCESS`
+
+**Response 200:**
+```json
+{
+  "did": "did:idkitty:0x...",
+  "total": 84,
+  "page": 1,
+  "pages": 4,
+  "events": [
+    {
+      "event": "AUTH_SUCCESS",
+      "ip": "1.2.3.4",
+      "metadata": {},
+      "timestamp": "2024-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+Query: `AuditLog.find({ did }).sort({ timestamp: -1 }).skip((page-1)*limit).limit(limit)`
+
+**Errors:** 401 (no JWT or DID mismatch), 404
+
+---
+
+### 5.2 Auth Endpoints
+
+#### `GET /api/auth/challenge/:did` (modified)
+
+Same as v0 but now rejects revoked identities.
+
+**New behavior:**
+- Load identity; if `revokedAt` is set → 410 `{ "error": "identity_revoked" }`
+- Otherwise: same challenge generation + in-memory storage as v0
+
+Rate limited: 10 requests/min per IP.
+
+---
+
+#### `POST /api/auth/verify` (modified)
+
+Same signature verification as v0. **Now returns refresh token in addition to access token.**
+
+**Request:** Same as v0 — `{ did, signature }`
+
+**Steps:**
+1. Load identity; reject if revoked
+2. Fetch + delete challenge from in-memory store (unchanged)
+3. Verify ECDSA-P256 signature (unchanged)
+4. Generate RS256 access token (15 min)
+5. Generate raw refresh token (64 random hex bytes)
+6. Bcrypt-hash the refresh token and push to `identity.refreshTokens[]`
+7. Prune expired tokens from the array before saving
+8. Increment `authCount`
+9. Write `AUTH_SUCCESS` or `AUTH_FAILED` audit log
+
+**Response 200:**
+```json
+{
+  "accessToken": "<RS256 JWT>",
+  "refreshToken": "<64-byte hex string>",
+  "expiresIn": 900,
+  "did": "did:idkitty:0x..."
+}
+```
+
+Rate limited: 5 requests/min per IP.
+
+---
+
+#### `POST /api/auth/refresh` (new)
+
+Exchange a valid refresh token for a new access token. Public endpoint (the refresh token IS the credential).
+
+**Request:**
+```json
+{ "did": "did:idkitty:0x...", "refreshToken": "<64-byte hex>" }
+```
+
+**Steps:**
+1. Load identity; reject if revoked
+2. Filter `refreshTokens[]` to remove any expired entries
+3. Find a token where `bcrypt.compare(refreshToken, entry.hash)` passes and `entry.expiresAt > now`
+4. If not found → 401
+5. Issue new RS256 access token
+6. (Do NOT rotate the refresh token in v1 — rotation is a v1.5 improvement)
+
+**Response 200:**
+```json
+{
+  "accessToken": "<RS256 JWT>",
+  "expiresIn": 900
+}
+```
+
+**Errors:** 401 (invalid or expired refresh token), 410 (identity revoked)
+
+---
+
+#### `POST /api/auth/revoke-session` (new)
+
+Invalidate a specific refresh token. JWT-protected.
+
+**Request:**
+```json
+{ "refreshToken": "<64-byte hex>" }
+```
+
+**Steps:**
+1. Load identity (from `req.user.sub`)
+2. Filter out the matching token using bcrypt.compare
+3. Save identity
+4. Write `SESSION_REVOKED` audit log
+
+**Response 200:**
+```json
+{ "revoked": true }
+```
+
+**Errors:** 401, 404 (token not found in array)
+
+---
+
+### 5.3 JWKS Endpoint (new)
+
+#### `GET /.well-known/jwks.json`
+
+Public. No auth. CDN-cacheable.
+
+**Response 200:**
+```json
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": "v1-2024",
+      "n": "<base64url modulus>",
+      "e": "AQAB"
+    }
+  ]
+}
+```
+
+Response headers:
+```
+Cache-Control: public, max-age=3600
+```
+
+---
+
+### 5.4 Stats Endpoint (unchanged)
+
+`GET /api/stats` — public, returns aggregate counts from MongoDB. No changes.
+
+---
+
+## 6. Blockchain Service (modified)
 
 ```js
 // src/services/blockchain.service.js
-import { ethers } from 'ethers';
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
-const DIDRegistry = require('../contracts/DIDRegistry.json');
 
-// Lazily initialized contract instance
-let contract;
-
-const getContract = () => {
-  if (!contract) {
-    const provider = new ethers.JsonRpcProvider(process.env.POLYGON_RPC_URL);
-    const wallet   = new ethers.Wallet(process.env.PRIVATE_KEY, provider);
-    contract = new ethers.Contract(process.env.CONTRACT_ADDRESS, DIDRegistry.abi, wallet);
-  }
-  return contract;
-};
-
-export const registerOnChain = async (did, publicKey) => {
-  const instance = getContract();
-  const tx = await instance.registerDID(did, publicKey);
-  await tx.wait();
-  return tx.hash;
-};
+registerDID(did, publicKey)     // unchanged from v0
+rotateKey(did, newPublicKey)    // NEW — calls DIDRegistry.rotateKey(did, newPublicKey)
 ```
 
-If `POLYGON_RPC_URL`, `PRIVATE_KEY`, or `CONTRACT_ADDRESS` are not set, `getContract()` will throw. The caller in `identity.controller.js` wraps this in a try/catch and falls back to a mock `txHash`.
-
----
-
-## JWT Middleware
-
-`src/middleware/verifyJWT.js` — reads `Authorization: Bearer <token>`, verifies against `JWT_SECRET`, and attaches decoded payload to `req.user`. Returns 401 on missing or invalid token.
-
-Currently not applied to any route by default (all routes are public). Available for future use on protected endpoints.
-
----
-
-## CORS Configuration
-
-Applied in `app.js`:
-
+Both calls are fire-and-forget:
 ```js
-app.use(cors({
-  origin:         process.env.CORS_ORIGIN || 'http://localhost:5173',
-  methods:        ['GET', 'POST'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-}));
+setImmediate(() => blockchainService.rotateKey(did, newPublicKey).catch(console.error));
 ```
 
-In production (Render), set `CORS_ORIGIN` to the deployed frontend URL.
+Update `CONTRACT_ADDRESS` env var to the new DIDRegistry v1 deployment address.
 
 ---
 
-## `.env`
+## 7. Environment Variables
 
-```env
-PORT=5001
-MONGO_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/idkitty
-JWT_SECRET=<random-32-byte-hex>
-POLYGON_RPC_URL=https://rpc-amoy.polygon.technology
-PRIVATE_KEY=<wallet-private-key>
-CONTRACT_ADDRESS=<deployed-contract-address>
-CORS_ORIGIN=https://your-frontend.vercel.app
+All v0 vars remain. Additions:
+
 ```
+# JWT (RS256)
+JWT_PRIVATE_KEY=<base64-encoded RSA-2048 PKCS8 PEM>
+JWT_KID=v1-2024
 
-> `server.js` falls back to `PORT=5000` if not set, but the frontend's `api.js` expects port `5001` locally. Set `PORT=5001` in `.env`.
+# These REPLACE the v0 JWT_SECRET var:
+# Remove: JWT_SECRET=...
+```
 
 ---
 
-## Deployment (Render.com)
+## 8. Implementation Checklist
 
-The repo includes `render.yaml` for deployment to Render.
+### Auth Hardening
+- [ ] `scripts/generate-keypair.js` — generate RSA-2048 key pair, print base64 env vars
+- [ ] `src/services/jwt.service.js` — RS256 sign/verify + JWKS builder
+- [ ] `GET /.well-known/jwks.json` route
+- [ ] Update `POST /api/auth/verify` — RS256 access token + refresh token issuance
+- [ ] `POST /api/auth/refresh` route + controller
+- [ ] `POST /api/auth/revoke-session` route + controller
+- [ ] `src/middleware/rateLimiter.js` — challenge + verify limiters
+- [ ] Apply rate limiters in auth router
 
-```yaml
-services:
-  - type: web
-    name: idkitty-backend
-    runtime: node
-    buildCommand: npm install
-    startCommand:  npm start
-    envVars:
-      - key:   POLYGON_RPC_URL
-        value: https://rpc-amoy.polygon.technology
-      - key:   MONGO_URI
-        sync: false
-      - key:   JWT_SECRET
-        sync: false
-      - key:   PRIVATE_KEY
-        sync: false
-      - key:   CONTRACT_ADDRESS
-        sync: false
-      - key:   CORS_ORIGIN
-        sync: false
-```
+### Identity Lifecycle
+- [ ] Update `Identity.model.js` — add `keyHistory`, `keyType`, `username`, `usernameChangedAt`, `refreshTokens`, `revokedAt`; add username sparse index
+- [ ] `POST /api/identity/:did/rotate-key` route + controller
+- [ ] `POST /api/identity/:did/revoke` route + controller
+- [ ] Update `GET /api/auth/challenge/:did` — reject revoked identities
+- [ ] Update `POST /api/auth/verify` — reject revoked identities
+- [ ] Update `GET /api/identity/:did` — include `username`, `keyVersion` in response
 
-`MONGO_URI`, `JWT_SECRET`, `PRIVATE_KEY`, `CONTRACT_ADDRESS`, and `CORS_ORIGIN` must be set manually in the Render dashboard (marked `sync: false`).
+### Username System
+- [ ] `POST /api/identity/:did/username` route + controller (claim/change + cooldown)
+- [ ] `GET /api/identity/username/:username` route + controller
+- [ ] `GET /api/identity/username/:username/available` route + controller
+- [ ] Reserved words list constant
 
----
+### Audit Log
+- [ ] `src/models/auditLog.model.js` — schema + compound index
+- [ ] `src/services/audit.service.js` — `writeLog()` fire-and-forget helper
+- [ ] Wire `writeLog` calls into: register, verify (success/fail), rotate-key, revoke, username endpoints, revoke-session
+- [ ] `GET /api/identity/:did/audit` route + controller (paginated, JWT-protected)
 
-## Smart Contract (reference)
+### Middleware & Infrastructure
+- [ ] `src/middleware/verifyJWT.js` — RS256 JWT verification middleware
+- [ ] Install new deps: `express-rate-limit`, `bcryptjs`
 
-See [docs/sms-spec.md](./sms-spec.md) for the full `DIDRegistry.sol` source, ABI, and deployment instructions.
+### Blockchain
+- [ ] Update `blockchain.service.js` — add `rotateKey(did, newPublicKey)` function
+- [ ] Update contract address env var after DIDRegistry v1 deployment
